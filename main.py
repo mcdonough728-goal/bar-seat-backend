@@ -380,6 +380,11 @@ def get_place_lat_lng(place_id: str):
     return lat, lng
 
 
+def weighted_average_seats(weighted_sum: float, weight_total: float) -> int:
+    # The tiny offset stops rounding error turning e.g. 6 seats into 5.
+    return math.floor(weighted_sum / weight_total + 1e-9)
+
+
 def calculate_weighted_status(rows: List[Dict[str, Any]]):
     current_time = now_utc()
     weighted_sum = 0.0
@@ -394,7 +399,11 @@ def calculate_weighted_status(rows: List[Dict[str, Any]]):
         weighted_sum += seats * weight
         weight_total += weight
 
-    average = None if weight_total == 0 else math.floor(weighted_sum / weight_total)
+    average = (
+        None
+        if weight_total == 0
+        else weighted_average_seats(weighted_sum, weight_total)
+    )
 
     if not rows:
         return {"average": None, "minutes": None}
@@ -454,9 +463,9 @@ def fetch_nearby_page(
     if status not in ("OK", "ZERO_RESULTS"):
         print(f"NEARBY {place_type} status:", status)
         print(f"NEARBY {place_type} error:", payload.get("error_message"))
-        return [], None
+        return [], None, False
 
-    return payload.get("results", []), payload.get("next_page_token")
+    return payload.get("results", []), payload.get("next_page_token"), True
 
 
 def dedupe_places(places: List[Dict[str, Any]]):
@@ -482,7 +491,7 @@ def fetch_nearby_places_optimized(
     min_results_before_paging: int = 18,
     allow_second_page: bool = True,
 ):
-    first_page_results, next_page_token = fetch_nearby_page(
+    first_page_results, next_page_token, _ = fetch_nearby_page(
         lat=lat,
         lng=lng,
         radius=radius,
@@ -500,7 +509,7 @@ def fetch_nearby_places_optimized(
 
     time.sleep(2)
 
-    second_page_results, _ = fetch_nearby_page(
+    second_page_results, _, _ = fetch_nearby_page(
         lat=lat,
         lng=lng,
         radius=radius,
@@ -669,6 +678,7 @@ def status(place_id):
         "seat_reports",
         params={
             "place_id": f"eq.{place_id}",
+            "order": "created_at.desc",
         },
     )
 
@@ -762,8 +772,8 @@ def status_batch():
     for place_id in place_ids:
         weight_total = weighted[place_id]["weight_total"]
         if weight_total > 0:
-            statuses[place_id]["average"] = math.floor(
-                weighted[place_id]["weighted_sum"] / weight_total
+            statuses[place_id]["average"] = weighted_average_seats(
+                weighted[place_id]["weighted_sum"], weight_total
             )
 
     return jsonify({"statuses": statuses})
@@ -953,14 +963,14 @@ def places_nearby():
 
         print("PLACES_NEARBY CACHE MISS:", cache_key)
 
-        restaurants, restaurants_next_page_token = fetch_nearby_page(
+        restaurants, restaurants_next_page_token, restaurants_ok = fetch_nearby_page(
             lat=lat,
             lng=lng,
             radius=radius,
             place_type="restaurant",
             google_key=google_key,
         )
-        bars, bars_next_page_token = fetch_nearby_page(
+        bars, bars_next_page_token, bars_ok = fetch_nearby_page(
             lat=lat,
             lng=lng,
             radius=radius,
@@ -980,15 +990,19 @@ def places_nearby():
 
         filtered_payload = filter_hidden_places_from_payload(payload)
 
-        try:
-            set_nearby_cache(cache_key, payload)
-        except Exception as error:
-            print("NEARBY CACHE SAVE FAILED:", repr(error))
+        # Don't save results from a failed Google call, or the area looks empty.
+        if restaurants_ok and bars_ok:
+            try:
+                set_nearby_cache(cache_key, payload)
+            except Exception as error:
+                print("NEARBY CACHE SAVE FAILED:", repr(error))
 
         return jsonify(filtered_payload), 200
 
     except Exception as error:
-        return jsonify({"error": f"places_nearby failed: {repr(error)}"}), 500
+        # The full error can contain the API key, so keep it out of the response.
+        print("PLACES_NEARBY FAILED:", type(error).__name__)
+        return json_error("places_nearby failed", 500)
 
 @app.route("/places-nearby-page", methods=["GET"])
 def places_nearby_page():
@@ -1161,14 +1175,36 @@ def place_photo():
         return json_error("missing ref", 400)
 
     maxwidth = request.args.get("maxwidth", "800")
-    url = "https://maps.googleapis.com/maps/api/place/photo"
-    query_string = f"?maxwidth={maxwidth}&photoreference={ref}&key={google_key}"
-    return redirect(url + query_string, code=302)
+
+    # Ask Google for the photo here, then send the app only the final image
+    # address, which does not contain the API key.
+    try:
+        response = requests.get(
+            "https://maps.googleapis.com/maps/api/place/photo",
+            params={
+                "maxwidth": maxwidth,
+                "photoreference": ref,
+                "key": google_key,
+            },
+            timeout=10,
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        print("PLACE PHOTO ERROR:", type(error).__name__)
+        return json_error("photo unavailable", 502)
+
+    image_url = response.headers.get("Location")
+    if response.status_code not in (301, 302, 303, 307, 308) or not image_url:
+        print("PLACE PHOTO ERROR: status", response.status_code)
+        return json_error("photo unavailable", 502)
+
+    if google_key in image_url:
+        print("PLACE PHOTO ERROR: key found in image address")
+        return json_error("photo unavailable", 502)
+
+    return redirect(image_url, code=302)
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     socketio.run(app, host="0.0.0.0", port=port, allow_unsafe_werkzeug=True)
-
-
-   
