@@ -98,6 +98,7 @@ def supabase_post(
     table: str,
     *,
     json_body: Dict[str, Any],
+    params: Optional[Dict[str, Any]] = None,
     timeout: int = 10,
     merge_duplicates: bool = False,
 ):
@@ -108,6 +109,7 @@ def supabase_post(
     return requests.post(
         f"{SUPABASE_URL}/rest/v1/{table}",
         headers=headers,
+        params=params,
         json=json_body,
         timeout=timeout,
     )
@@ -125,6 +127,15 @@ def supabase_patch(
         headers=HEADERS,
         params=params,
         json=json_body,
+        timeout=timeout,
+    )
+
+
+def supabase_delete(table: str, *, params: Dict[str, Any], timeout: int = 10):
+    return requests.delete(
+        f"{SUPABASE_URL}/rest/v1/{table}",
+        headers=HEADERS,
+        params=params,
         timeout=timeout,
     )
 
@@ -869,6 +880,101 @@ def bar_seating_batch():
         }
 
     return jsonify({"votes": output})
+
+
+def get_request_reporter_id() -> Optional[str]:
+    # Sent as a header, not in the address, so it stays out of the server logs.
+    reporter_id = request.headers.get("X-Reporter-Id", "").strip()
+    if not reporter_id or len(reporter_id) > 100:
+        return None
+    return reporter_id
+
+
+@app.route("/me/profile", methods=["GET"])
+def my_profile():
+    reporter_id = get_request_reporter_id()
+    if not reporter_id:
+        return json_error("missing reporter id", 400)
+
+    saved = supabase_get(
+        "saved_bars",
+        params={
+            "select": "id,place_id,name,neighborhood,note,created_at",
+            "reporter_id": f"eq.{reporter_id}",
+            "order": "created_at.desc",
+        },
+    )
+    reports = supabase_get(
+        "seat_reports",
+        params={
+            "select": "id,place_id,seats,created_at,bar_name",
+            "reporter_id": f"eq.{reporter_id}",
+            "order": "created_at.desc",
+            "limit": "10",
+        },
+    )
+
+    if saved.status_code != 200 or reports.status_code != 200:
+        print("PROFILE LOAD ERROR:", saved.status_code, reports.status_code)
+        return json_error("could not load profile", 502)
+
+    return jsonify(
+        {"saved_bars": saved.json() or [], "recent_reports": reports.json() or []}
+    )
+
+
+@app.route("/me/saved-bars", methods=["POST"])
+def save_bar():
+    reporter_id = get_request_reporter_id()
+    if not reporter_id:
+        return json_error("missing reporter id", 400)
+
+    data = request.json or {}
+    place_id = str(data.get("place_id") or "").strip()
+    if not place_id:
+        return json_error("missing place_id", 400)
+
+    response = supabase_post(
+        "saved_bars",
+        params={"on_conflict": "reporter_id,place_id"},
+        json_body={
+            "reporter_id": reporter_id,
+            "place_id": place_id,
+            "name": str(data.get("name") or "Unknown place")[:200],
+            "neighborhood": str(data.get("neighborhood") or "Unknown area")[:200],
+            "note": str(data.get("note") or "Saved place")[:200],
+        },
+        merge_duplicates=True,
+    )
+
+    if response.status_code not in (200, 201):
+        print("SAVE BAR ERROR:", response.status_code, response.text)
+        return json_error("could not save bar", 502)
+
+    return jsonify({"ok": True})
+
+
+@app.route("/me/saved-bars/remove", methods=["POST"])
+def remove_saved_bar():
+    reporter_id = get_request_reporter_id()
+    if not reporter_id:
+        return json_error("missing reporter id", 400)
+
+    data = request.json or {}
+    place_id = str(data.get("place_id") or "").strip()
+    if not place_id:
+        return json_error("missing place_id", 400)
+
+    response = supabase_delete(
+        "saved_bars",
+        params={"reporter_id": f"eq.{reporter_id}", "place_id": f"eq.{place_id}"},
+    )
+
+    if response.status_code not in (200, 204):
+        print("REMOVE BAR ERROR:", response.status_code, response.text)
+        return json_error("could not remove bar", 502)
+
+    return jsonify({"ok": True})
 
 
 @app.route("/admin/can-hide-place", methods=["GET"])
