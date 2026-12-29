@@ -34,9 +34,13 @@ PLACE_DETAILS_CACHE_TTL_SECONDS = 86400
 COOLDOWN_MINUTES = 10
 RECENT_WINDOW_MINUTES = 60
 MAX_SUBMIT_DISTANCE_MILES = 1.0
+MAX_SEATS = 200
+MAX_MEMORY_CACHE_ENTRIES = 500
+NEARBY_PAGE_CACHE_TTL_SECONDS = NEARBY_CACHE_TTL_MINUTES * 60
 
 autocomplete_cache: Dict[str, Dict[str, Any]] = {}
 place_details_cache: Dict[str, Dict[str, Any]] = {}
+nearby_page_cache: Dict[str, Dict[str, Any]] = {}
 
 
 def now_utc() -> datetime:
@@ -75,10 +79,13 @@ def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float
 
 
 def build_nearby_cache_key(lat: str, lng: str, radius: str) -> str:
-    lat_key = f"{float(lat):.2f}"
-    lng_key = f"{float(lng):.2f}"
-    radius_key = str(int(float(radius)))
-    return f"nearby:{lat_key}:{lng_key}:{radius_key}"
+    # Round to about a third of a mile, so nearby searches share saved results
+    # without one neighborhood being answered with another's bars.
+    lat_key = f"{round(float(lat) * 200) / 200:.3f}"
+    lng_key = f"{round(float(lng) * 200) / 200:.3f}"
+    radius_key = str(max(500, int(round(float(radius) / 500) * 500)))
+    return f"nearby2:{lat_key}:{lng_key}:{radius_key}"
+
 
 def supabase_get(
     table: str,
@@ -258,6 +265,10 @@ def set_memory_cache(
     cache_key: str,
     payload: Any,
 ):
+    # Keep the cache from growing forever: drop the oldest entries.
+    while len(cache_store) >= MAX_MEMORY_CACHE_ENTRIES:
+        cache_store.pop(next(iter(cache_store)), None)
+
     cache_store[cache_key] = {
         "created_at": now_utc(),
         "payload": payload,
@@ -451,6 +462,7 @@ def fetch_nearby_page(
     place_type: str,
     google_key: str,
     next_page_token: Optional[str] = None,
+    keyword: Optional[str] = None,
 ):
     base_url = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
 
@@ -466,6 +478,8 @@ def fetch_nearby_page(
             "type": place_type,
             "key": google_key,
         }
+        if keyword:
+            params["keyword"] = keyword
 
     response = google_get(base_url, params=params, timeout=10)
     payload = response.json()
@@ -532,6 +546,44 @@ def fetch_nearby_places_optimized(
     all_results.extend(second_page_results)
     return dedupe_places(all_results)
 
+
+def parse_total_seats(value: Any, open_seats: int) -> Optional[int]:
+    # Optional, so ignore anything that doesn't make sense.
+    try:
+        total = int(value)
+    except (TypeError, ValueError):
+        return None
+
+    if total < max(1, open_seats) or total > MAX_SEATS:
+        return None
+    return total
+
+
+def typical_total_seats(rows: List[Dict[str, Any]]) -> Optional[int]:
+    # The middle of the 5 newest counts, so one wrong count doesn't stick.
+    totals = [row["total_seats"] for row in rows if row.get("total_seats")][:5]
+    if not totals:
+        return None
+    return sorted(totals)[len(totals) // 2]
+
+
+def fetch_total_seats(place_id: str) -> Optional[int]:
+    response = supabase_get(
+        "seat_reports",
+        params={
+            "select": "total_seats",
+            "place_id": f"eq.{place_id}",
+            "total_seats": "not.is.null",
+            "order": "created_at.desc",
+            "limit": "5",
+        },
+    )
+
+    if response.status_code != 200:
+        return None
+    return typical_total_seats(response.json() or [])
+
+
 @app.route("/submit", methods=["POST"])
 def submit():
     data = request.json or {}
@@ -555,8 +607,8 @@ def submit():
 
     try:
         seats_num = int(seats)
-        if seats_num < 0:
-            return json_error("Seats must be 0 or greater", 400)
+        if seats_num < 0 or seats_num > MAX_SEATS:
+            return json_error(f"Seats must be between 0 and {MAX_SEATS}", 400)
     except Exception:
         return json_error("Seats must be a number", 400)
 
@@ -655,6 +707,10 @@ def submit():
     if has_bar_seating is not None:
         payload["has_bar_seating"] = bool(has_bar_seating)
 
+    total_seats = parse_total_seats(data.get("total_seats"), seats_num)
+    if total_seats is not None:
+        payload["total_seats"] = total_seats
+
     response = supabase_post(
         "seat_reports",
         json_body=payload,
@@ -715,7 +771,7 @@ def status_batch():
         "seat_reports",
         params={
             "place_id": f"in.({quoted})",
-            "select": "place_id,seats,created_at,has_bar_seating",
+            "select": "place_id,seats,created_at,has_bar_seating,total_seats",
             "order": "created_at.desc",
         },
         timeout=10,
@@ -742,9 +798,11 @@ def status_batch():
             "minutes": None,
             "recent_reports": 0,
             "has_bar_seating": None,
+            "total_seats": None,
         }
         for pid in place_ids
     }
+    rows_by_place: Dict[str, List[Dict[str, Any]]] = {}
 
     weighted = {
         pid: {
@@ -758,6 +816,8 @@ def status_batch():
         place_id = row["place_id"]
         if place_id not in statuses:
             continue
+
+        rows_by_place.setdefault(place_id, []).append(row)
 
         created_at = parse_iso_datetime(row["created_at"])
         minutes_old = (current_time - created_at).total_seconds() / 60
@@ -781,6 +841,9 @@ def status_batch():
             weighted[place_id]["weight_total"] += weight
 
     for place_id in place_ids:
+        statuses[place_id]["total_seats"] = typical_total_seats(
+            rows_by_place.get(place_id, [])
+        )
         weight_total = weighted[place_id]["weight_total"]
         if weight_total > 0:
             statuses[place_id]["average"] = weighted_average_seats(
@@ -812,7 +875,13 @@ def latest(place_id):
     created_at = parse_iso_datetime(rows[0]["created_at"])
     minutes_ago = int((now_utc() - created_at).total_seconds() / 60)
 
-    return jsonify({"seats": rows[0]["seats"], "minutes": minutes_ago})
+    return jsonify(
+        {
+            "seats": rows[0]["seats"],
+            "minutes": minutes_ago,
+            "total_seats": fetch_total_seats(place_id),
+        }
+    )
 
 
 @app.route("/last-update/<path:place_id>")
@@ -1075,6 +1144,9 @@ def places_nearby():
             radius=radius,
             place_type="restaurant",
             google_key=google_key,
+            # Google tags many restaurants with a bar as just "restaurant", so
+            # ask for restaurants that match the word "bar".
+            keyword="bar",
         )
         bars, bars_next_page_token, bars_ok = fetch_nearby_page(
             lat=lat,
@@ -1126,6 +1198,23 @@ def places_nearby_page():
     except RuntimeError as error:
         return json_error(str(error), 500)
 
+    cached = get_memory_cache(
+        nearby_page_cache,
+        page_token,
+        NEARBY_PAGE_CACHE_TTL_SECONDS,
+    )
+    if cached is not None:
+        return (
+            jsonify(
+                {
+                    "place_type": place_type,
+                    "results": filter_hidden_places_from_results(cached["results"]),
+                    "next_page_token": cached["next_page_token"],
+                }
+            ),
+            200,
+        )
+
     for attempt in range(4):
         response = google_get(
             "https://maps.googleapis.com/maps/api/place/nearbysearch/json",
@@ -1140,6 +1229,14 @@ def places_nearby_page():
 
         if status in ("OK", "ZERO_RESULTS"):
             results = dedupe_places(payload.get("results", []))
+            set_memory_cache(
+                nearby_page_cache,
+                page_token,
+                {
+                    "results": results,
+                    "next_page_token": payload.get("next_page_token"),
+                },
+            )
             filtered_results = filter_hidden_places_from_results(results)
 
             return (
