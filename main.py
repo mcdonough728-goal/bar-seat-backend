@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import math
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -84,7 +85,7 @@ def build_nearby_cache_key(lat: str, lng: str, radius: str) -> str:
     lat_key = f"{round(float(lat) * 200) / 200:.3f}"
     lng_key = f"{round(float(lng) * 200) / 200:.3f}"
     radius_key = str(max(500, int(round(float(radius) / 500) * 500)))
-    return f"nearby2:{lat_key}:{lng_key}:{radius_key}"
+    return f"nearby3:{lat_key}:{lng_key}:{radius_key}"
 
 
 def supabase_get(
@@ -462,7 +463,6 @@ def fetch_nearby_page(
     place_type: str,
     google_key: str,
     next_page_token: Optional[str] = None,
-    keyword: Optional[str] = None,
 ):
     base_url = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
 
@@ -478,8 +478,6 @@ def fetch_nearby_page(
             "type": place_type,
             "key": google_key,
         }
-        if keyword:
-            params["keyword"] = keyword
 
     response = google_get(base_url, params=params, timeout=10)
     payload = response.json()
@@ -491,6 +489,146 @@ def fetch_nearby_page(
         return [], None, False
 
     return payload.get("results", []), payload.get("next_page_token"), True
+
+
+# Fields for Google's newer search. It says whether a place serves drinks and
+# takes reservations, which is how we spot restaurants that have a bar.
+TEXT_SEARCH_FIELDS = ",".join(
+    [
+        "nextPageToken",
+        "places.id",
+        "places.displayName",
+        "places.shortFormattedAddress",
+        "places.location",
+        "places.types",
+        "places.photos",
+        "places.rating",
+        "places.priceLevel",
+        "places.currentOpeningHours.openNow",
+        "places.servesCocktails",
+        "places.servesWine",
+        "places.servesBeer",
+        "places.reservable",
+    ]
+)
+
+PRICE_LEVELS = {
+    "PRICE_LEVEL_FREE": 0,
+    "PRICE_LEVEL_INEXPENSIVE": 1,
+    "PRICE_LEVEL_MODERATE": 2,
+    "PRICE_LEVEL_EXPENSIVE": 3,
+    "PRICE_LEVEL_VERY_EXPENSIVE": 4,
+}
+
+COUNTER_SERVICE_TYPES = {"cafe", "bakery", "meal_takeaway", "meal_delivery", "store"}
+TEXT_PAGE_PREFIX = "text"
+PHOTO_NAME_PATTERN = re.compile(r"places/[A-Za-z0-9_-]+/photos/[A-Za-z0-9_-]+")
+
+
+def new_place_has_bar(place: Dict[str, Any]) -> bool:
+    if "bar" in (place.get("types") or []) or place.get("servesCocktails"):
+        return True
+    serves_drinks = place.get("servesWine") or place.get("servesBeer")
+    return bool(serves_drinks and place.get("reservable"))
+
+
+def legacy_restaurant_may_have_bar(place: Dict[str, Any]) -> bool:
+    # The older search doesn't mention drinks, so go by price and type.
+    types = set(place.get("types") or [])
+    if "bar" in types or "night_club" in types:
+        return True
+    return (place.get("price_level") or 0) >= 2 and not types & COUNTER_SERVICE_TYPES
+
+
+def to_legacy_place(place: Dict[str, Any]) -> Dict[str, Any]:
+    # Match the shape of the older search, so the app can treat them the same.
+    location = place.get("location") or {}
+    result: Dict[str, Any] = {
+        "place_id": place.get("id"),
+        "name": (place.get("displayName") or {}).get("text"),
+        "vicinity": place.get("shortFormattedAddress"),
+        "geometry": {
+            "location": {
+                "lat": location.get("latitude"),
+                "lng": location.get("longitude"),
+            }
+        },
+        "types": ["restaurant"]
+        + (["bar"] if "bar" in (place.get("types") or []) else []),
+        "photos": [
+            {"photo_reference": photo.get("name")}
+            for photo in (place.get("photos") or [])[:1]
+        ],
+    }
+
+    if place.get("rating") is not None:
+        result["rating"] = place["rating"]
+    if place.get("priceLevel") in PRICE_LEVELS:
+        result["price_level"] = PRICE_LEVELS[place["priceLevel"]]
+
+    open_now = (place.get("currentOpeningHours") or {}).get("openNow")
+    if open_now is not None:
+        result["opening_hours"] = {"open_now": open_now}
+
+    return result
+
+
+def search_restaurants_with_bars(
+    lat: float,
+    lng: float,
+    radius: float,
+    google_key: str,
+    page_token: Optional[str] = None,
+):
+    """Returns (places, next_page_token), or None if the search isn't available."""
+    lat_span = radius / 111000
+    lng_span = radius / (111000 * max(0.1, math.cos(math.radians(lat))))
+
+    body: Dict[str, Any] = {
+        "textQuery": "restaurant with a bar",
+        "includedType": "restaurant",
+        "pageSize": 20,
+        "locationRestriction": {
+            "rectangle": {
+                "low": {"latitude": lat - lat_span, "longitude": lng - lng_span},
+                "high": {"latitude": lat + lat_span, "longitude": lng + lng_span},
+            }
+        },
+    }
+    if page_token:
+        body["pageToken"] = page_token
+
+    try:
+        response = requests.post(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": google_key,
+                "X-Goog-FieldMask": TEXT_SEARCH_FIELDS,
+            },
+            json=body,
+            timeout=10,
+        )
+    except requests.RequestException as error:
+        print("TEXT SEARCH FAILED:", type(error).__name__)
+        return None
+
+    if response.status_code != 200:
+        print("TEXT SEARCH STATUS:", response.status_code, response.text[:300])
+        return None
+
+    payload = response.json()
+    places = [
+        to_legacy_place(place)
+        for place in payload.get("places") or []
+        if new_place_has_bar(place)
+    ]
+
+    next_token = payload.get("nextPageToken")
+    if next_token:
+        # Google needs the same search repeated with the token, so carry it along.
+        next_token = f"{TEXT_PAGE_PREFIX}:{lat}:{lng}:{radius}:{next_token}"
+    return places, next_token
 
 
 def dedupe_places(places: List[Dict[str, Any]]):
@@ -1138,16 +1276,27 @@ def places_nearby():
 
         print("PLACES_NEARBY CACHE MISS:", cache_key)
 
-        restaurants, restaurants_next_page_token, restaurants_ok = fetch_nearby_page(
-            lat=lat,
-            lng=lng,
-            radius=radius,
-            place_type="restaurant",
-            google_key=google_key,
-            # Google tags many restaurants with a bar as just "restaurant", so
-            # ask for restaurants that match the word "bar".
-            keyword="bar",
+        found = search_restaurants_with_bars(
+            float(lat), float(lng), float(radius), google_key
         )
+
+        if found is not None:
+            restaurants, restaurants_next_page_token = found
+            restaurants_ok = True
+        else:
+            restaurants, restaurants_next_page_token, restaurants_ok = (
+                fetch_nearby_page(
+                    lat=lat,
+                    lng=lng,
+                    radius=radius,
+                    place_type="restaurant",
+                    google_key=google_key,
+                )
+            )
+            restaurants = [
+                place for place in restaurants if legacy_restaurant_may_have_bar(place)
+            ]
+
         bars, bars_next_page_token, bars_ok = fetch_nearby_page(
             lat=lat,
             lng=lng,
@@ -1215,6 +1364,36 @@ def places_nearby_page():
             200,
         )
 
+    if page_token.startswith(f"{TEXT_PAGE_PREFIX}:"):
+        try:
+            _, lat, lng, radius, text_token = page_token.split(":", 4)
+            found = search_restaurants_with_bars(
+                float(lat), float(lng), float(radius), google_key, text_token
+            )
+        except ValueError:
+            return json_error("invalid page_token", 400)
+
+        if found is None:
+            return json_error("places_nearby_page failed", 502)
+
+        places, next_page_token = found
+        results = dedupe_places(places)
+        set_memory_cache(
+            nearby_page_cache,
+            page_token,
+            {"results": results, "next_page_token": next_page_token},
+        )
+        return (
+            jsonify(
+                {
+                    "place_type": place_type,
+                    "results": filter_hidden_places_from_results(results),
+                    "next_page_token": next_page_token,
+                }
+            ),
+            200,
+        )
+
     for attempt in range(4):
         response = google_get(
             "https://maps.googleapis.com/maps/api/place/nearbysearch/json",
@@ -1229,6 +1408,10 @@ def places_nearby_page():
 
         if status in ("OK", "ZERO_RESULTS"):
             results = dedupe_places(payload.get("results", []))
+            if place_type == "restaurant":
+                results = [
+                    place for place in results if legacy_restaurant_may_have_bar(place)
+                ]
             set_memory_cache(
                 nearby_page_cache,
                 page_token,
@@ -1381,14 +1564,21 @@ def place_photo():
 
     # Ask Google for the photo here, then send the app only the final image
     # address, which does not contain the API key.
+    if PHOTO_NAME_PATTERN.fullmatch(ref):
+        photo_url = f"https://places.googleapis.com/v1/{ref}/media"
+        photo_params = {"maxWidthPx": maxwidth, "key": google_key}
+    else:
+        photo_url = "https://maps.googleapis.com/maps/api/place/photo"
+        photo_params = {
+            "maxwidth": maxwidth,
+            "photoreference": ref,
+            "key": google_key,
+        }
+
     try:
         response = requests.get(
-            "https://maps.googleapis.com/maps/api/place/photo",
-            params={
-                "maxwidth": maxwidth,
-                "photoreference": ref,
-                "key": google_key,
-            },
+            photo_url,
+            params=photo_params,
             timeout=10,
             allow_redirects=False,
         )
